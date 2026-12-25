@@ -1,7 +1,17 @@
 import axios from 'axios';
 
+const isLocalHost =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1');
+
+// Use VITE_API_URL when configured; otherwise use localhost in dev/Docker
+// and the deployed Render backend on production hosts (e.g. Vercel).
 const API_BASE_URL =
-  import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+  import.meta.env.VITE_API_URL ||
+  (isLocalHost
+    ? 'http://localhost:5000/api'
+    : 'https://student-group-and-assignment-management.onrender.com/api');
 
 const api = axios.create({
   baseURL: API_BASE_URL,
