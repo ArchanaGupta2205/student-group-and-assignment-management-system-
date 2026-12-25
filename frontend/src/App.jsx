@@ -4,6 +4,7 @@ import ProtectedRoute from './components/ProtectedRoute';
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
 import StudentDashboard from './pages/StudentDashboard';
+import CourseAssignmentsPage from './pages/CourseAssignmentsPage';
 import AdminDashboard from './pages/AdminDashboard';
 
 function HomeRedirect() {
@@ -27,6 +28,15 @@ export default function App() {
             element={
               <ProtectedRoute allowedRoles={['STUDENT']}>
                 <StudentDashboard />
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/courses/:courseId"
+            element={
+              <ProtectedRoute allowedRoles={['STUDENT']}>
+                <CourseAssignmentsPage />
               </ProtectedRoute>
             }
           />

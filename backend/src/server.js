@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const { pool } = require('./config/db');
 const authRoutes = require('./routes/authRoutes');
+const courseRoutes = require('./routes/courseRoutes');
 const groupRoutes = require('./routes/groupRoutes');
 const assignmentRoutes = require('./routes/assignmentRoutes');
 const submissionRoutes = require('./routes/submissionRoutes');
@@ -31,6 +32,15 @@ app.use(
 
 app.use(express.json());
 
+// Friendly root route
+app.get('/', (_req, res) => {
+  res.status(200).json({
+    service: 'Joineazy Student, Group & Assignment API',
+    status: 'running',
+    health: '/api/health',
+  });
+});
+
 // Health check route (verifies Express + PostgreSQL connection)
 app.get('/api/health', async (_req, res) => {
   try {
@@ -43,6 +53,7 @@ app.get('/api/health', async (_req, res) => {
 
 // Mount routes
 app.use('/api/auth', authRoutes);
+app.use('/api/courses', courseRoutes);
 app.use('/api/groups', groupRoutes);
 app.use('/api/assignments', assignmentRoutes);
 app.use('/api/submissions', submissionRoutes);

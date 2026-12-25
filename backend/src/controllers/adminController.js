@@ -2,12 +2,17 @@ const { pool, query } = require('../config/db');
 
 function normalizeGroupIds(targetGroupIds) {
   if (!Array.isArray(targetGroupIds)) return [];
-  return [...new Set(targetGroupIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))];
+  return [
+    ...new Set(
+      targetGroupIds
+        .map((id) => Number(id))
+        .filter((id) => Number.isInteger(id) && id > 0)
+    ),
+  ];
 }
 
 /**
  * GET /api/admin/groups
- * Returns all groups, their members, and submission progress.
  */
 async function getAllGroups(_req, res, next) {
   try {
@@ -17,6 +22,7 @@ async function getAllGroups(_req, res, next) {
          g.name,
          g.description,
          g.created_at,
+         COALESCE(g.leader_id, g.created_by) AS leader_id,
          creator.name AS created_by_name,
          COALESCE(
            (
@@ -39,17 +45,7 @@ async function getAllGroups(_req, res, next) {
          (
            SELECT COUNT(*)::int
            FROM assignments a
-           WHERE a.assign_to = 'ALL'
-              OR EXISTS (
-                SELECT 1 FROM assignment_targets at
-                WHERE at.assignment_id = a.id AND at.group_id = g.id
-              )
-         ) AS total_assignments,
-         (
-           SELECT COUNT(*)::int
-           FROM submissions s
-           JOIN assignments a ON a.id = s.assignment_id
-           WHERE s.group_id = g.id
+           WHERE a.submission_type = 'GROUP'
              AND (
                a.assign_to = 'ALL'
                OR EXISTS (
@@ -57,6 +53,12 @@ async function getAllGroups(_req, res, next) {
                  WHERE at.assignment_id = a.id AND at.group_id = g.id
                )
              )
+         ) AS total_assignments,
+         (
+           SELECT COUNT(*)::int
+           FROM submissions s
+           JOIN assignments a ON a.id = s.assignment_id
+           WHERE s.group_id = g.id AND a.submission_type = 'GROUP'
          ) AS submitted_count
        FROM groups g
        JOIN users creator ON creator.id = g.created_by
@@ -79,21 +81,30 @@ async function getAllGroups(_req, res, next) {
 }
 
 /**
- * GET /api/admin/assignments
- * Lists every assignment with target groups and completion counts.
+ * GET /api/admin/assignments?courseId=optional
  */
-async function listAdminAssignments(_req, res, next) {
+async function listAdminAssignments(req, res, next) {
   try {
-    const totalGroupsRes = await query('SELECT COUNT(*)::int AS count FROM groups');
-    const totalGroups = totalGroupsRes.rows[0].count;
+    const courseId = req.query.courseId ? Number(req.query.courseId) : null;
+    const params = courseId ? [courseId] : [];
+    const courseFilter = courseId ? 'WHERE a.course_id = $1' : '';
+
+    const totalGroups = (await query('SELECT COUNT(*)::int AS count FROM groups')).rows[0].count;
+    const totalStudents = (
+      await query("SELECT COUNT(*)::int AS count FROM users WHERE role = 'STUDENT'")
+    ).rows[0].count;
 
     const result = await query(
       `SELECT
          a.id,
+         a.course_id,
+         c.code AS course_code,
+         c.title AS course_title,
          a.title,
          a.description,
          a.due_date,
          a.onedrive_link,
+         a.submission_type,
          a.assign_to,
          a.created_at,
          a.updated_at,
@@ -111,33 +122,36 @@ async function listAdminAssignments(_req, res, next) {
            '[]'::json
          ) AS target_groups,
          (
-           SELECT COUNT(*)::int
-           FROM submissions s
-           WHERE s.assignment_id = a.id
-             AND (
-               a.assign_to = 'ALL'
-               OR EXISTS (
-                 SELECT 1 FROM assignment_targets at
-                 WHERE at.assignment_id = a.id AND at.group_id = s.group_id
-               )
-             )
-         ) AS submitted_group_count
+           SELECT COUNT(*)::int FROM submissions s WHERE s.assignment_id = a.id
+         ) AS submitted_count,
+         CASE
+           WHEN a.course_id IS NOT NULL THEN (
+             SELECT COUNT(*)::int FROM course_enrollments ce WHERE ce.course_id = a.course_id
+           )
+           ELSE 0
+         END AS enrolled_student_count
        FROM assignments a
+       LEFT JOIN courses c ON c.id = a.course_id
        JOIN users u ON u.id = a.created_by
-       ORDER BY a.created_at DESC`
+       ${courseFilter}
+       ORDER BY a.created_at DESC`,
+      params
     );
 
     const assignments = result.rows.map((a) => {
-      const assignedGroupCount =
-        a.assign_to === 'ALL' ? totalGroups : a.target_groups.length;
+      const assignedCount =
+        a.submission_type === 'INDIVIDUAL'
+          ? a.enrolled_student_count || totalStudents
+          : a.assign_to === 'ALL'
+          ? totalGroups
+          : a.target_groups.length;
       return {
         ...a,
         target_group_ids: a.target_groups.map((g) => g.id),
-        assigned_group_count: assignedGroupCount,
+        assigned_group_count: assignedCount,
+        submitted_group_count: a.submitted_count,
         completion_percent:
-          assignedGroupCount > 0
-            ? Math.round((a.submitted_group_count / assignedGroupCount) * 100)
-            : 0,
+          assignedCount > 0 ? Math.min(100, Math.round((a.submitted_count / assignedCount) * 100)) : 0,
       };
     });
 
@@ -149,14 +163,15 @@ async function listAdminAssignments(_req, res, next) {
 
 /**
  * POST /api/admin/assignments
- * Creates a new assignment and optional target group mappings atomically.
  */
 async function createAssignment(req, res, next) {
   const {
+    courseId,
     title,
     description = '',
     dueDate,
     onedriveLink,
+    submissionType = 'GROUP',
     assignTo = 'ALL',
     targetGroupIds = [],
   } = req.body;
@@ -167,12 +182,22 @@ async function createAssignment(req, res, next) {
     });
   }
 
+  if (!['INDIVIDUAL', 'GROUP'].includes(submissionType)) {
+    return res.status(400).json({ error: 'submissionType must be INDIVIDUAL or GROUP.' });
+  }
+
   if (!['ALL', 'SPECIFIC'].includes(assignTo)) {
     return res.status(400).json({ error: 'assignTo must be ALL or SPECIFIC.' });
   }
 
+  const parsedCourseId = courseId ? Number(courseId) : null;
+  if (courseId && (!Number.isInteger(parsedCourseId) || parsedCourseId <= 0)) {
+    return res.status(400).json({ error: 'Invalid courseId.' });
+  }
+
+  const effectiveAssignTo = submissionType === 'INDIVIDUAL' ? 'ALL' : assignTo;
   const groupIds = normalizeGroupIds(targetGroupIds);
-  if (assignTo === 'SPECIFIC' && groupIds.length === 0) {
+  if (effectiveAssignTo === 'SPECIFIC' && groupIds.length === 0) {
     return res.status(400).json({
       error: 'Please select at least one group when assigning to specific groups.',
     });
@@ -183,22 +208,25 @@ async function createAssignment(req, res, next) {
     await client.query('BEGIN');
 
     const inserted = await client.query(
-      `INSERT INTO assignments (title, description, due_date, onedrive_link, assign_to, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, title, description, due_date, onedrive_link, assign_to, created_by, created_at, updated_at`,
+      `INSERT INTO assignments
+         (course_id, title, description, due_date, onedrive_link, submission_type, assign_to, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id, course_id, title, description, due_date, onedrive_link, submission_type, assign_to, created_by, created_at, updated_at`,
       [
+        parsedCourseId,
         title.trim(),
         description.trim(),
         new Date(dueDate).toISOString(),
         onedriveLink.trim(),
-        assignTo,
+        submissionType,
+        effectiveAssignTo,
         req.user.userId,
       ]
     );
 
     const assignment = inserted.rows[0];
 
-    if (assignTo === 'SPECIFIC') {
+    if (effectiveAssignTo === 'SPECIFIC') {
       for (const groupId of groupIds) {
         await client.query(
           `INSERT INTO assignment_targets (assignment_id, group_id)
@@ -225,15 +253,16 @@ async function createAssignment(req, res, next) {
 
 /**
  * PUT /api/admin/assignments/:id
- * Updates an assignment and refreshes target groups atomically.
  */
 async function updateAssignment(req, res, next) {
   const assignmentId = Number(req.params.id);
   const {
+    courseId,
     title,
     description = '',
     dueDate,
     onedriveLink,
+    submissionType = 'GROUP',
     assignTo = 'ALL',
     targetGroupIds = [],
   } = req.body;
@@ -248,12 +277,15 @@ async function updateAssignment(req, res, next) {
     });
   }
 
-  if (!['ALL', 'SPECIFIC'].includes(assignTo)) {
-    return res.status(400).json({ error: 'assignTo must be ALL or SPECIFIC.' });
+  if (!['INDIVIDUAL', 'GROUP'].includes(submissionType)) {
+    return res.status(400).json({ error: 'submissionType must be INDIVIDUAL or GROUP.' });
   }
 
+  const parsedCourseId = courseId ? Number(courseId) : null;
+  const effectiveAssignTo = submissionType === 'INDIVIDUAL' ? 'ALL' : assignTo;
   const groupIds = normalizeGroupIds(targetGroupIds);
-  if (assignTo === 'SPECIFIC' && groupIds.length === 0) {
+
+  if (effectiveAssignTo === 'SPECIFIC' && groupIds.length === 0) {
     return res.status(400).json({
       error: 'Please select at least one group when assigning to specific groups.',
     });
@@ -265,20 +297,24 @@ async function updateAssignment(req, res, next) {
 
     const updated = await client.query(
       `UPDATE assignments
-       SET title = $1,
-           description = $2,
-           due_date = $3,
-           onedrive_link = $4,
-           assign_to = $5,
+       SET course_id = $1,
+           title = $2,
+           description = $3,
+           due_date = $4,
+           onedrive_link = $5,
+           submission_type = $6,
+           assign_to = $7,
            updated_at = NOW()
-       WHERE id = $6
-       RETURNING id, title, description, due_date, onedrive_link, assign_to, created_by, created_at, updated_at`,
+       WHERE id = $8
+       RETURNING id, course_id, title, description, due_date, onedrive_link, submission_type, assign_to, created_by, created_at, updated_at`,
       [
+        parsedCourseId,
         title.trim(),
         description.trim(),
         new Date(dueDate).toISOString(),
         onedriveLink.trim(),
-        assignTo,
+        submissionType,
+        effectiveAssignTo,
         assignmentId,
       ]
     );
@@ -288,13 +324,9 @@ async function updateAssignment(req, res, next) {
       return res.status(404).json({ error: 'Assignment not found.' });
     }
 
-    // Replace target group mappings cleanly
-    await client.query(
-      'DELETE FROM assignment_targets WHERE assignment_id = $1',
-      [assignmentId]
-    );
+    await client.query('DELETE FROM assignment_targets WHERE assignment_id = $1', [assignmentId]);
 
-    if (assignTo === 'SPECIFIC') {
+    if (effectiveAssignTo === 'SPECIFIC') {
       for (const groupId of groupIds) {
         await client.query(
           `INSERT INTO assignment_targets (assignment_id, group_id)
@@ -321,7 +353,6 @@ async function updateAssignment(req, res, next) {
 
 /**
  * DELETE /api/admin/assignments/:id
- * Deletes an assignment (ON DELETE CASCADE removes targets & submissions).
  */
 async function deleteAssignment(req, res, next) {
   try {
@@ -339,9 +370,7 @@ async function deleteAssignment(req, res, next) {
       return res.status(404).json({ error: 'Assignment not found.' });
     }
 
-    return res.status(200).json({
-      message: `Deleted "${deleted.rows[0].title}".`,
-    });
+    return res.status(200).json({ message: `Deleted "${deleted.rows[0].title}".` });
   } catch (err) {
     return next(err);
   }
@@ -349,17 +378,19 @@ async function deleteAssignment(req, res, next) {
 
 /**
  * GET /api/admin/analytics
- * Summary KPI counts + chart-ready group performance & assignment completion data.
  */
 async function getAnalytics(_req, res, next) {
   try {
     const countsResult = await query(
       `SELECT
          (SELECT COUNT(*)::int FROM users WHERE role = 'STUDENT') AS total_students,
+         (SELECT COUNT(*)::int FROM courses) AS total_courses,
          (SELECT COUNT(*)::int FROM groups) AS total_groups,
          (SELECT COUNT(*)::int FROM assignments) AS total_assignments,
          (SELECT COUNT(*)::int FROM submissions) AS total_submissions`
     );
+
+    const { total_students, total_courses, total_groups, total_assignments } = countsResult.rows[0];
 
     const groupPerfResult = await query(
       `SELECT
@@ -369,17 +400,7 @@ async function getAnalytics(_req, res, next) {
          (
            SELECT COUNT(*)::int
            FROM assignments a
-           WHERE a.assign_to = 'ALL'
-              OR EXISTS (
-                SELECT 1 FROM assignment_targets at
-                WHERE at.assignment_id = a.id AND at.group_id = g.id
-              )
-         ) AS total_assigned,
-         (
-           SELECT COUNT(*)::int
-           FROM submissions s
-           JOIN assignments a ON a.id = s.assignment_id
-           WHERE s.group_id = g.id
+           WHERE a.submission_type = 'GROUP'
              AND (
                a.assign_to = 'ALL'
                OR EXISTS (
@@ -387,6 +408,12 @@ async function getAnalytics(_req, res, next) {
                  WHERE at.assignment_id = a.id AND at.group_id = g.id
                )
              )
+         ) AS total_assigned,
+         (
+           SELECT COUNT(*)::int
+           FROM submissions s
+           JOIN assignments a ON a.id = s.assignment_id
+           WHERE s.group_id = g.id AND a.submission_type = 'GROUP'
          ) AS submitted_count
        FROM groups g
        ORDER BY submitted_count DESC, g.name ASC`
@@ -396,41 +423,33 @@ async function getAnalytics(_req, res, next) {
       ...g,
       pending_count: Math.max(0, g.total_assigned - g.submitted_count),
       completion_percent:
-        g.total_assigned > 0
-          ? Math.round((g.submitted_count / g.total_assigned) * 100)
-          : 0,
+        g.total_assigned > 0 ? Math.round((g.submitted_count / g.total_assigned) * 100) : 0,
     }));
 
-    const totalGroups = countsResult.rows[0].total_groups;
     const assignmentPerfResult = await query(
       `SELECT
          a.id AS assignment_id,
          a.title,
          a.due_date,
+         a.submission_type,
          a.assign_to,
+         c.code AS course_code,
          CASE
+           WHEN a.submission_type = 'INDIVIDUAL' THEN (
+             SELECT COUNT(*)::int FROM course_enrollments ce WHERE ce.course_id = a.course_id
+           )
            WHEN a.assign_to = 'ALL' THEN $1::int
            ELSE (
-             SELECT COUNT(*)::int
-             FROM assignment_targets at
-             WHERE at.assignment_id = a.id
+             SELECT COUNT(*)::int FROM assignment_targets at WHERE at.assignment_id = a.id
            )
          END AS assigned_groups,
          (
-           SELECT COUNT(*)::int
-           FROM submissions s
-           WHERE s.assignment_id = a.id
-             AND (
-               a.assign_to = 'ALL'
-               OR EXISTS (
-                 SELECT 1 FROM assignment_targets at
-                 WHERE at.assignment_id = a.id AND at.group_id = s.group_id
-               )
-             )
+           SELECT COUNT(*)::int FROM submissions s WHERE s.assignment_id = a.id
          ) AS submitted_groups
        FROM assignments a
+       LEFT JOIN courses c ON c.id = a.course_id
        ORDER BY a.due_date ASC`,
-      [totalGroups]
+      [total_groups]
     );
 
     const assignmentCompletion = assignmentPerfResult.rows.map((a) => ({
@@ -438,20 +457,21 @@ async function getAnalytics(_req, res, next) {
       pending_groups: Math.max(0, a.assigned_groups - a.submitted_groups),
       completion_percent:
         a.assigned_groups > 0
-          ? Math.round((a.submitted_groups / a.assigned_groups) * 100)
+          ? Math.min(100, Math.round((a.submitted_groups / a.assigned_groups) * 100))
           : 0,
     }));
 
-    const totalExpected = groupPerformance.reduce((sum, g) => sum + g.total_assigned, 0);
-    const totalConfirmed = groupPerformance.reduce((sum, g) => sum + g.submitted_count, 0);
+    const totalExpected = assignmentCompletion.reduce((sum, a) => sum + a.assigned_groups, 0);
+    const totalConfirmed = assignmentCompletion.reduce((sum, a) => sum + a.submitted_groups, 0);
     const overallCompletionPercent =
-      totalExpected > 0 ? Math.round((totalConfirmed / totalExpected) * 100) : 0;
+      totalExpected > 0 ? Math.min(100, Math.round((totalConfirmed / totalExpected) * 100)) : 0;
 
     return res.status(200).json({
       summary: {
-        totalStudents: countsResult.rows[0].total_students,
-        totalGroups,
-        totalAssignments: countsResult.rows[0].total_assignments,
+        totalStudents: total_students,
+        totalCourses: total_courses,
+        totalGroups: total_groups,
+        totalAssignments: total_assignments,
         totalSubmissions: totalConfirmed,
         totalExpectedSubmissions: totalExpected,
         overallCompletionPercent,
@@ -465,71 +485,50 @@ async function getAnalytics(_req, res, next) {
 }
 
 /**
- * GET /api/admin/tracking?assignmentId=optional
- * Returns both group-wise AND student-wise submission confirmation rows.
+ * GET /api/admin/tracking?courseId=&assignmentId=&status=ALL|ACKNOWLEDGED|PENDING
+ * Supports filtering both group-wise & student-wise submission tracking.
  */
 async function getTracking(req, res, next) {
   try {
+    const courseId = req.query.courseId ? Number(req.query.courseId) : null;
     const assignmentId = req.query.assignmentId ? Number(req.query.assignmentId) : null;
-    if (req.query.assignmentId && (!Number.isInteger(assignmentId) || assignmentId <= 0)) {
-      return res.status(400).json({ error: 'Invalid assignmentId filter.' });
+    const statusFilter = String(req.query.status || 'ALL').toUpperCase();
+
+    const groupClauses = [];
+    const groupParams = [];
+    if (assignmentId) {
+      groupParams.push(assignmentId);
+      groupClauses.push(`a.id = $${groupParams.length}`);
     }
+    if (courseId) {
+      groupParams.push(courseId);
+      groupClauses.push(`a.course_id = $${groupParams.length}`);
+    }
+    const extraGroupWhere = groupClauses.length ? `AND ${groupClauses.join(' AND ')}` : '';
 
-    const params = assignmentId ? [assignmentId] : [];
-    const assignmentFilter = assignmentId ? 'AND a.id = $1' : '';
-
-    // 1. Group-wise tracking: every (assignment, assigned group) pair + submission info
+    // 1. Group-wise tracking (for GROUP assignments)
     const groupWiseResult = await query(
       `SELECT
          a.id AS assignment_id,
          a.title AS assignment_title,
+         a.course_id,
+         c.code AS course_code,
          a.due_date,
+         a.submission_type,
          g.id AS group_id,
          g.name AS group_name,
          (SELECT COUNT(*)::int FROM group_members gm WHERE gm.group_id = g.id) AS member_count,
-         COALESCE(s.status, 'PENDING') AS status,
-         s.confirmed_at,
+         CASE WHEN s.id IS NOT NULL THEN 'ACKNOWLEDGED' ELSE 'PENDING' END AS status,
+         COALESCE(s.acknowledged_at, s.confirmed_at) AS confirmed_at,
          s.note,
          cu.name AS confirmed_by_name
        FROM assignments a
+       LEFT JOIN courses c ON c.id = a.course_id
        CROSS JOIN groups g
        LEFT JOIN submissions s
          ON s.assignment_id = a.id AND s.group_id = g.id
-       LEFT JOIN users cu
-         ON cu.id = s.confirmed_by
-       WHERE (
-         a.assign_to = 'ALL'
-         OR EXISTS (
-           SELECT 1 FROM assignment_targets at
-           WHERE at.assignment_id = a.id AND at.group_id = g.id
-         )
-       )
-       ${assignmentFilter}
-       ORDER BY a.due_date ASC, g.name ASC`,
-      params
-    );
-
-    // 2. Student-wise tracking: each student × their group(s) × assigned assignments
-    const studentWiseResult = await query(
-      `SELECT
-         u.id AS student_user_id,
-         u.name AS student_name,
-         u.student_id,
-         u.email,
-         g.id AS group_id,
-         g.name AS group_name,
-         gm.role_in_group,
-         a.id AS assignment_id,
-         a.title AS assignment_title,
-         a.due_date,
-         COALESCE(s.status, 'PENDING') AS status,
-         s.confirmed_at,
-         (s.confirmed_by = u.id) AS confirmed_by_this_student
-       FROM users u
-       LEFT JOIN group_members gm ON gm.user_id = u.id
-       LEFT JOIN groups g ON g.id = gm.group_id
-       LEFT JOIN assignments a
-         ON g.id IS NOT NULL
+       LEFT JOIN users cu ON cu.id = s.confirmed_by
+       WHERE a.submission_type = 'GROUP'
          AND (
            a.assign_to = 'ALL'
            OR EXISTS (
@@ -537,17 +536,77 @@ async function getTracking(req, res, next) {
              WHERE at.assignment_id = a.id AND at.group_id = g.id
            )
          )
-         ${assignmentFilter}
-       LEFT JOIN submissions s
-         ON s.assignment_id = a.id AND s.group_id = g.id
-       WHERE u.role = 'STUDENT'
-       ORDER BY u.name ASC, a.due_date ASC`,
-      params
+         ${extraGroupWhere}
+       ORDER BY a.due_date ASC, g.name ASC`,
+      groupParams
     );
 
+    // 2. Student-wise tracking (covers BOTH INDIVIDUAL & GROUP acknowledgments via submission_acknowledgments!)
+    const studentClauses = [];
+    const studentParams = [];
+    if (assignmentId) {
+      studentParams.push(assignmentId);
+      studentClauses.push(`a.id = $${studentParams.length}`);
+    }
+    if (courseId) {
+      studentParams.push(courseId);
+      studentClauses.push(`a.course_id = $${studentParams.length}`);
+    }
+    const extraStudentWhere = studentClauses.length ? `AND ${studentClauses.join(' AND ')}` : '';
+
+    const studentWiseResult = await query(
+      `SELECT
+         u.id AS student_user_id,
+         u.name AS student_name,
+         u.student_id,
+         u.email,
+         c.code AS course_code,
+         a.id AS assignment_id,
+         a.title AS assignment_title,
+         a.submission_type,
+         a.due_date,
+         g.name AS group_name,
+         CASE WHEN sa.id IS NOT NULL THEN 'ACKNOWLEDGED' ELSE 'PENDING' END AS status,
+         sa.acknowledged_at AS confirmed_at,
+         acu.name AS acknowledged_by_name,
+         (sa.acknowledged_by = u.id) AS confirmed_by_this_student
+       FROM users u
+       JOIN course_enrollments ce ON ce.student_id = u.id
+       JOIN courses c ON c.id = ce.course_id
+       JOIN assignments a ON a.course_id = c.id
+       LEFT JOIN LATERAL (
+         SELECT g2.id, g2.name
+         FROM groups g2
+         JOIN group_members gm2 ON gm2.group_id = g2.id AND gm2.user_id = u.id
+         ORDER BY g2.created_at DESC
+         LIMIT 1
+       ) g ON a.submission_type = 'GROUP'
+       LEFT JOIN LATERAL (
+         SELECT ack.id, ack.acknowledged_at, ack.acknowledged_by
+         FROM submission_acknowledgments ack
+         WHERE ack.assignment_id = a.id AND ack.user_id = u.id
+         ORDER BY ack.acknowledged_at DESC
+         LIMIT 1
+       ) sa ON TRUE
+       LEFT JOIN users acu ON acu.id = sa.acknowledged_by
+       WHERE u.role = 'STUDENT'
+         ${extraStudentWhere}
+       ORDER BY u.name ASC, a.due_date ASC`,
+      studentParams
+    );
+
+    const matchStatus = (row) => {
+      if (statusFilter === 'ALL') return true;
+      if (statusFilter === 'ACKNOWLEDGED' || statusFilter === 'SUBMITTED') {
+        return row.status === 'ACKNOWLEDGED';
+      }
+      if (statusFilter === 'PENDING') return row.status === 'PENDING';
+      return true;
+    };
+
     return res.status(200).json({
-      groupWise: groupWiseResult.rows,
-      studentWise: studentWiseResult.rows,
+      groupWise: groupWiseResult.rows.filter(matchStatus),
+      studentWise: studentWiseResult.rows.filter(matchStatus),
     });
   } catch (err) {
     return next(err);

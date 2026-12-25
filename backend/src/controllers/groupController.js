@@ -2,27 +2,29 @@ const { pool, query } = require('../config/db');
 
 /**
  * POST /api/groups
- * Student creates a new group and is automatically added as its LEADER.
- * Uses a PostgreSQL transaction (BEGIN / COMMIT / ROLLBACK) so both inserts
- * succeed together or fail together (atomicity — the "A" in ACID).
+ * Creates a group with the creator explicitly recorded as leader_id and LEADER member.
  */
 async function createGroup(req, res, next) {
-  const { name, description = '' } = req.body;
+  const { name, description = '', courseId = null } = req.body;
 
   if (!name || !name.trim()) {
     return res.status(400).json({ error: 'Group name is required.' });
   }
 
-  const client = await pool.connect();
+  const parsedCourseId = courseId ? Number(courseId) : null;
+  if (courseId && (!Number.isInteger(parsedCourseId) || parsedCourseId <= 0)) {
+    return res.status(400).json({ error: 'Invalid course ID.' });
+  }
 
+  const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
     const groupResult = await client.query(
-      `INSERT INTO groups (name, description, created_by)
-       VALUES ($1, $2, $3)
-       RETURNING id, name, description, created_by, created_at`,
-      [name.trim(), description.trim(), req.user.userId]
+      `INSERT INTO groups (name, description, created_by, leader_id, course_id)
+       VALUES ($1, $2, $3, $3, $4)
+       RETURNING id, name, description, created_by, leader_id, course_id, created_at`,
+      [name.trim(), description.trim(), req.user.userId, parsedCourseId]
     );
 
     const group = groupResult.rows[0];
@@ -52,16 +54,12 @@ async function createGroup(req, res, next) {
     await client.query('ROLLBACK');
     return next(err);
   } finally {
-    // Always release the pooled client back to pg.Pool!
     client.release();
   }
 }
 
 /**
  * GET /api/groups/my
- * Returns every group the logged-in student belongs to, including:
- * - full member list (via json_agg)
- * - progress stats (total assigned, submitted count, percentage)
  */
 async function getMyGroups(req, res, next) {
   try {
@@ -73,8 +71,11 @@ async function getMyGroups(req, res, next) {
          g.name,
          g.description,
          g.created_by,
+         COALESCE(g.leader_id, g.created_by) AS leader_id,
+         g.course_id,
          g.created_at,
          my_gm.role_in_group AS my_role,
+         lu.name AS leader_name,
          COALESCE(
            (
              SELECT json_agg(
@@ -99,29 +100,25 @@ async function getMyGroups(req, res, next) {
          (
            SELECT COUNT(*)::int
            FROM assignments a
-           WHERE a.assign_to = 'ALL'
-              OR EXISTS (
-                SELECT 1
-                FROM assignment_targets at
-                WHERE at.assignment_id = a.id AND at.group_id = g.id
-              )
+           WHERE a.submission_type = 'GROUP'
+             AND (
+               a.assign_to = 'ALL'
+               OR EXISTS (
+                 SELECT 1 FROM assignment_targets at
+                 WHERE at.assignment_id = a.id AND at.group_id = g.id
+               )
+             )
          ) AS total_assignments,
          (
            SELECT COUNT(*)::int
            FROM submissions s
            JOIN assignments a ON a.id = s.assignment_id
            WHERE s.group_id = g.id
-             AND (
-               a.assign_to = 'ALL'
-               OR EXISTS (
-                 SELECT 1
-                 FROM assignment_targets at
-                 WHERE at.assignment_id = a.id AND at.group_id = g.id
-               )
-             )
+             AND a.submission_type = 'GROUP'
          ) AS submitted_count
        FROM groups g
        JOIN group_members my_gm ON my_gm.group_id = g.id AND my_gm.user_id = $1
+       LEFT JOIN users lu ON lu.id = COALESCE(g.leader_id, g.created_by)
        ORDER BY g.created_at DESC`,
       [userId]
     );
@@ -142,40 +139,42 @@ async function getMyGroups(req, res, next) {
 
 /**
  * POST /api/groups/:groupId/members
- * Adds an existing student to a group by email OR student_id.
- * Body: { identifier: "alice@college.edu" } OR { email } OR { studentId }
+ * Adds an existing student by email OR student_id.
+ * Also reflects any already-acknowledged group submissions onto the new member.
  */
 async function addGroupMember(req, res, next) {
+  const groupId = Number(req.params.groupId);
+  const rawIdentifier =
+    req.body.identifier || req.body.email || req.body.studentId || '';
+  const identifier = String(rawIdentifier).trim();
+
+  if (!Number.isInteger(groupId) || groupId <= 0) {
+    return res.status(400).json({ error: 'Invalid group ID.' });
+  }
+
+  if (!identifier) {
+    return res.status(400).json({
+      error: 'Please provide a student email or student ID.',
+    });
+  }
+
+  const client = await pool.connect();
   try {
-    const groupId = Number(req.params.groupId);
-    const rawIdentifier =
-      req.body.identifier || req.body.email || req.body.studentId || '';
-    const identifier = String(rawIdentifier).trim();
+    await client.query('BEGIN');
 
-    if (!Number.isInteger(groupId) || groupId <= 0) {
-      return res.status(400).json({ error: 'Invalid group ID.' });
-    }
-
-    if (!identifier) {
-      return res.status(400).json({
-        error: 'Please provide a student email or student ID.',
-      });
-    }
-
-    // Check that the requester is a member of this group
-    const membershipCheck = await query(
+    const membershipCheck = await client.query(
       'SELECT role_in_group FROM group_members WHERE group_id = $1 AND user_id = $2',
       [groupId, req.user.userId]
     );
 
     if (membershipCheck.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(403).json({
         error: 'Only members of this group can add new members.',
       });
     }
 
-    // Look up the target student by email (case-insensitive) OR student_id (case-insensitive)
-    const studentResult = await query(
+    const studentResult = await client.query(
       `SELECT id, name, email, student_id, role
        FROM users
        WHERE LOWER(email) = LOWER($1) OR UPPER(student_id) = UPPER($1)`,
@@ -183,6 +182,7 @@ async function addGroupMember(req, res, next) {
     );
 
     if (studentResult.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({
         error: 'No registered student found with that email or student ID.',
       });
@@ -191,29 +191,43 @@ async function addGroupMember(req, res, next) {
     const student = studentResult.rows[0];
 
     if (student.role !== 'STUDENT') {
+      await client.query('ROLLBACK');
       return res.status(400).json({
         error: 'Only student accounts can be added to a group.',
       });
     }
 
-    // Check if already a member
-    const existingMember = await query(
+    const existingMember = await client.query(
       'SELECT id FROM group_members WHERE group_id = $1 AND user_id = $2',
       [groupId, student.id]
     );
 
     if (existingMember.rows.length > 0) {
+      await client.query('ROLLBACK');
       return res.status(409).json({
         error: `${student.name} is already a member of this group.`,
       });
     }
 
-    const inserted = await query(
+    const inserted = await client.query(
       `INSERT INTO group_members (group_id, user_id, role_in_group)
        VALUES ($1, $2, 'MEMBER')
        RETURNING role_in_group, joined_at`,
       [groupId, student.id]
     );
+
+    // Sync any existing group acknowledgments to this newly joined member
+    await client.query(
+      `INSERT INTO submission_acknowledgments
+         (submission_id, assignment_id, user_id, acknowledged_by, group_id, acknowledged_at)
+       SELECT s.id, s.assignment_id, $1, s.confirmed_by, s.group_id, s.acknowledged_at
+       FROM submissions s
+       WHERE s.group_id = $2
+       ON CONFLICT (assignment_id, user_id, group_id) DO NOTHING`,
+      [student.id, groupId]
+    );
+
+    await client.query('COMMIT');
 
     return res.status(201).json({
       message: `${student.name} added to the group.`,
@@ -227,13 +241,15 @@ async function addGroupMember(req, res, next) {
       },
     });
   } catch (err) {
+    await client.query('ROLLBACK');
     return next(err);
+  } finally {
+    client.release();
   }
 }
 
 /**
  * DELETE /api/groups/:groupId/members/:memberId
- * Allows a group LEADER to remove any member, or a member to leave on their own.
  */
 async function removeGroupMember(req, res, next) {
   try {
